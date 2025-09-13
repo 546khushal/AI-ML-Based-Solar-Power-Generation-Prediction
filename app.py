@@ -1,20 +1,22 @@
-# app.py
 import streamlit as st
 import joblib
 import pandas as pd
+import matplotlib.pyplot as plt
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime, timedelta
+import numpy as np
 import os
-import io
+from dotenv import load_dotenv
 
 # Load environment variables first
-from dotenv import load_dotenv
 load_dotenv()
 
 # Now import utils - after all other imports
 try:
-    from utils import get_historical_solar_data, calculate_optimal_angles, calculate_energy_savings, get_real_time_weather
+    from utils import get_historical_solar_data, calculate_optimal_angles, calculate_energy_savings
+    from utils import get_city_coordinates, get_real_time_weather, estimate_irradiance_from_weather
+    from utils import validate_numeric_dataframe
 except ImportError as e:
     st.error(f"Import Error: {e}")
     st.stop()
@@ -25,13 +27,13 @@ try:
     model = model_data['model']
     feature_names = model_data['feature_names']
 except FileNotFoundError:
-    st.error("❌ Model file not found. Please train the model first by running `python train_model.py`.")
+    st.error("❌ Model file not found. Please train the model first.")
     st.stop()
 except Exception as e:
     st.error(f"❌ Error loading model: {e}")
     st.stop()
 
-# --- Page Configuration and CSS ---
+# Page configuration
 st.set_page_config(
     page_title="Solar Guru Pro", 
     page_icon="☀️",
@@ -39,6 +41,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+# Custom CSS
 st.markdown("""
 <style>
     .main-header {
@@ -47,234 +50,200 @@ st.markdown("""
         text-align: center;
         margin-bottom: 1rem;
     }
-    .stTabs [data-baseweb="tab-list"] button [data-testid="stMarkdownContainer"] p {
-        font-size: 1.2rem;
-        font-weight: bold;
+    .historical-card {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 20px;
+        border-radius: 15px;
+        margin: 10px 0;
+    }
+    .metric-card {
+        background-color: #ffffff;
+        padding: 15px;
+        border-radius: 12px;
+        box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+        margin: 10px 0;
+        border-left: 4px solid #667eea;
     }
 </style>
 """, unsafe_allow_html=True)
 
-# --- Session State Initialization ---
+# Main app
+st.markdown('<h1 class="main-header">☀️ Solar Guru Pro</h1>', unsafe_allow_html=True)
+st.markdown("### Advanced Solar Analysis with Historical Weather Data")
+
+# Initialize session state
 if 'historical_data' not in st.session_state:
     st.session_state.historical_data = None
 if 'current_city' not in st.session_state:
     st.session_state.current_city = "Delhi"
-if 'last_update' not in st.session_state:
-    st.session_state.last_update = datetime.now() - timedelta(minutes=15)
-    
-# --- Sidebar for Historical Data Analysis ---
+
+# Sidebar for historical data analysis
 with st.sidebar:
     st.header("📊 Historical Data Analysis")
+    
     city = st.selectbox("Select City for Analysis", 
-                        ["Delhi", "Mumbai", "Chennai", "Bangalore", "Kolkata", "Pune", "Hyderabad"],
-                        index=0)
+                       ["Delhi", "Mumbai", "Chennai", "Bangalore", "Kolkata", "Pune", "Hyderabad"],
+                       index=0)
     
     days_back = st.slider("Analysis Period (days)", 7, 90, 30)
     
     if st.button("📈 Load Historical Data", use_container_width=True):
-        st.session_state.historical_data = None  # Clear previous data
-        st.session_state.current_city = city
-        with st.spinner(f"Fetching {days_back} days of historical weather data for {city}..."):
+        with st.spinner("Fetching historical weather data from Open-Meteo..."):
             historical_data = get_historical_solar_data(city, days_back)
             if historical_data:
                 st.session_state.historical_data = historical_data
-                st.session_state.last_update = datetime.now()
+                st.session_state.current_city = city
                 st.success(f"Loaded {days_back} days of historical data for {city}!")
             else:
                 st.error("Could not fetch historical data. Please try again.")
 
-    st.markdown("---")
-    st.info("""
-    **Data Source:** Open-Meteo Historical Weather API
-    **Features:** Solar radiation, temperature, cloud cover
-    **Period:** Up to 90 days of historical data
-    """)
-
-# --- Main App Content ---
-st.markdown('<h1 class="main-header">☀️ Solar Guru Pro</h1>', unsafe_allow_html=True)
-st.markdown("### Advanced Solar Power Prediction & Analysis Platform")
-
-tab1, tab2, tab3 = st.tabs(["🚀 Live Prediction", "📈 Historical Analysis", "⚙️ System Configuration"])
-
-# --- Tab 1: Live Prediction ---
-with tab1:
-    st.header("Live Solar Power Prediction")
-    st.write("Enter your system details and get an instant power output estimate based on current weather conditions.")
-
-    col_input, col_pred = st.columns([1, 1])
+# Main content
+if st.session_state.historical_data:
+    data = st.session_state.historical_data
+    st.markdown(f'<div class="historical-card"><h3>📅 Historical Analysis: {data["city"]}</h3></div>', unsafe_allow_html=True)
     
-    with col_input:
-        user_city = st.text_input("Enter your city or a nearby city", value="Delhi")
-        surface_area = st.slider("Panel Surface Area (m²)", 1.0, 50.0, 10.0, 0.5)
-        efficiency = st.slider("Panel Efficiency (%)", 15.0, 25.0, 21.0, 0.1) / 100
-
-        with st.expander("Advanced Settings"):
-            tilt_angle = st.slider("Panel Tilt Angle (°)", 0.0, 90.0, 30.0, 1.0)
-            azimuth = st.slider("Azimuth Angle (°)", 0, 360, 180, 1) # 180 is South-facing
-
-    if st.button("🔮 Predict Power Output", use_container_width=True):
-        with st.spinner("Fetching current weather and predicting..."):
-            weather_data = get_real_time_weather(user_city)
-            if weather_data:
-                # Prepare input data for the model
-                input_data = {
-                    'irradiance': [weather_data['irradiance']],
-                    'temperature': [weather_data['temperature']],
-                    'cloud_cover': [weather_data['cloud_cover']],
-                    'surface_area': [surface_area],
-                    'efficiency': [efficiency],
-                    'tilt_angle': [tilt_angle],
-                    'azimuth': [azimuth],
-                    'hour_of_day': [datetime.now().hour],
-                    'day_of_year': [datetime.now().timetuple().tm_yday]
-                }
-                
-                input_df = pd.DataFrame(input_data, columns=feature_names)
-                
-                try:
-                    prediction = model.predict(input_df)[0]
-                    daily_energy = (prediction * 8) / 1000 # 8 hours of daylight
-                    savings = calculate_energy_savings(daily_energy)
-                    
-                    with col_pred:
-                        st.subheader(f"Results for {weather_data['city_name']}")
-                        st.success(f"**Current Estimated Power Output:**")
-                        st.metric("Power", f"{prediction:.2f} W", help="Watts")
-                        st.metric("Daily Energy", f"{daily_energy:.2f} kWh", help="Kilowatt-hours per day (estimate)")
-                        st.metric("Monthly Savings", f"₹{savings['monthly_savings']:.2f}", help="Estimated savings based on daily energy output")
-                        
-                        st.markdown("---")
-                        st.write("Current Weather Conditions:")
-                        st.info(f"""
-                        **🌡️ Temp:** {weather_data['temperature']} °C
-                        **☁️ Cloud Cover:** {weather_data['cloud_cover']}%
-                        **☀️ Solar Irradiance:** {weather_data['irradiance']} W/m²
-                        """)
-                except Exception as e:
-                    st.error(f"Prediction failed: {e}")
-            else:
-                st.warning("Could not fetch current weather data. Please check the city name.")
-
-# --- Tab 2: Historical Analysis ---
-with tab2:
-    st.header("Historical Solar Performance")
-    if st.session_state.historical_data:
-        data = st.session_state.historical_data
-        df = pd.DataFrame(data['daily_data'])
-        df['date'] = pd.to_datetime(df['date'])
-        
-        st.subheader(f"📅 Analysis for {data['city']} (Last {days_back} days)")
-        
-        col1, col2, col3, col4 = st.columns(4)
-        with col1:
-            st.metric("🌡️ Avg Temp", f"{df['temperature'].mean():.1f}°C")
-        with col2:
-            st.metric("☀️ Avg Solar Rad", f"{df['solar_radiation'].mean():.1f} W/m²")
-        with col3:
-            st.metric("☁️ Avg Cloud", f"{df['cloud_cover'].mean():.1f}%")
-        with col4:
-            st.metric("🔥 Max Rad", f"{df['max_radiation'].max():.1f} W/m²")
-
+    # Convert to DataFrame for easier manipulation
+    df = pd.DataFrame(data['daily_data'])
+    df['date'] = pd.to_datetime(df['date'])
+    
+    # Display key metrics
+    col1, col2, col3, col4 = st.columns(4)
+    
+    with col1:
+        avg_temp = df['temperature'].mean()
+        st.metric("🌡️ Avg Temperature", f"{avg_temp:.1f}°C")
+    
+    with col2:
+        avg_radiation = df['solar_radiation'].mean()
+        st.metric("☀️ Avg Solar Radiation", f"{avg_radiation:.1f} W/m²")
+    
+    with col3:
+        avg_cloud = df['cloud_cover'].mean()
+        st.metric("☁️ Avg Cloud Cover", f"{avg_cloud:.1f}%")
+    
+    with col4:
+        max_radiation = df['max_radiation'].max()
+        st.metric("🔥 Max Radiation", f"{max_radiation:.1f} W/m²")
+    
+    # Interactive charts
+    st.subheader("📈 Historical Trends")
+    
+    tab1, tab2, tab3 = st.tabs(["Solar Radiation", "Weather Patterns", "Efficiency Analysis"])
+    
+    with tab1:
         fig = px.line(df, x='date', y='solar_radiation', 
-                      title='Daily Solar Radiation Trends',
-                      labels={'solar_radiation': 'Solar Radiation (W/m²)', 'date': 'Date'})
+                     title='Daily Solar Radiation Trends',
+                     labels={'solar_radiation': 'Solar Radiation (W/m²)', 'date': 'Date'})
         st.plotly_chart(fig, use_container_width=True)
         
-        if st.checkbox("Show raw historical data"):
-            st.dataframe(df)
-
-        st.subheader("Actionable Insights & Recommendations")
+        # Radiation distribution
+        fig_hist = px.histogram(df, x='solar_radiation', 
+                               title='Distribution of Solar Radiation Values',
+                               labels={'solar_radiation': 'Solar Radiation (W/m²)'})
+        st.plotly_chart(fig_hist, use_container_width=True)
+    
+    with tab2:
+        # Weather parameters
+        fig_weather = go.Figure()
+        fig_weather.add_trace(go.Scatter(x=df['date'], y=df['temperature'], 
+                                       name='Temperature', line=dict(color='red')))
+        fig_weather.add_trace(go.Scatter(x=df['date'], y=df['cloud_cover'], 
+                                       name='Cloud Cover', yaxis='y2', line=dict(color='blue')))
         
-        # Optimal angles recommendation
-        optimal_tilt, optimal_azimuth = calculate_optimal_angles(data['latitude'])
-        st.success(f"""
-        **Optimal Panel Orientation for {data['city']}:**
-        * **Tilt Angle:** {optimal_tilt:.1f}°
-        * **Azimuth:** {optimal_azimuth}° (South-facing)
-        
-        Adjusting your panels to these angles can maximize energy capture year-round.
-        """)
-        
-        # Downloadable Report
-        st.markdown("---")
-        st.subheader("Generate & Download Report")
-        
-        # Simulate predictions for the historical period using average user settings
-        avg_irradiance = df['solar_radiation'].mean()
-        avg_temp = df['temperature'].mean()
-        avg_cloud = df['cloud_cover'].mean()
-        
-        # Create a DataFrame for predictions
-        historical_pred_df = pd.DataFrame()
-        historical_pred_df['date'] = df['date']
-        
-        # Using a fixed efficiency for the simulation
-        fixed_efficiency = 0.21
-        fixed_area = 10
-        
-        # Predict power for each historical day
-        predictions = []
-        for index, row in df.iterrows():
-            input_data = {
-                'irradiance': [row['solar_radiation']],
-                'temperature': [row['temperature']],
-                'cloud_cover': [row['cloud_cover']],
-                'surface_area': [fixed_area],
-                'efficiency': [fixed_efficiency],
-                'tilt_angle': [optimal_tilt],
-                'azimuth': [optimal_azimuth],
-                'hour_of_day': [12],  # Assume noon for simplicity
-                'day_of_year': [row['date'].timetuple().tm_yday]
-            }
-            input_df_pred = pd.DataFrame(input_data, columns=feature_names)
-            pred = model.predict(input_df_pred)[0]
-            predictions.append(pred)
-            
-        historical_pred_df['predicted_power_watts'] = predictions
-        historical_pred_df['predicted_energy_kwh'] = historical_pred_df['predicted_power_watts'] * 8 / 1000
-
-        # Create the report content
-        report_content = io.StringIO()
-        report_content.write(f"Solar Power Report for {data['city']}\n")
-        report_content.write(f"Analysis Period: {df['date'].min().date()} to {df['date'].max().date()}\n\n")
-        report_content.write("Key Metrics:\n")
-        report_content.write(f"Average Daily Energy Generation: {historical_pred_df['predicted_energy_kwh'].mean():.2f} kWh\n")
-        report_content.write(f"Total Predicted Energy: {historical_pred_df['predicted_energy_kwh'].sum():.2f} kWh\n")
-        report_content.write("\nDaily Predicted Values:\n")
-        historical_pred_df[['date', 'predicted_power_watts', 'predicted_energy_kwh']].to_csv(report_content, index=False)
-        
-        st.download_button(
-            label="📄 Download Full Report (CSV)",
-            data=report_content.getvalue(),
-            file_name=f"solar_report_{data['city']}.csv",
-            mime="text/csv",
-            use_container_width=True
+        fig_weather.update_layout(
+            title='Temperature and Cloud Cover Trends',
+            yaxis=dict(title='Temperature (°C)', titlefont=dict(color='red')),
+            yaxis2=dict(title='Cloud Cover (%)', titlefont=dict(color='blue'),
+                       overlaying='y', side='right'),
+            showlegend=True
         )
+        st.plotly_chart(fig_weather, use_container_width=True)
+    
+    with tab3:
+        # Calculate efficiency ratio
+        df['clear_sky_radiation'] = df.apply(lambda row: 
+            estimate_irradiance_from_weather(0, data['latitude'], data['longitude'], 
+                                           row['date']), 
+            axis=1
+        )
+        df['efficiency_ratio'] = df.apply(
+            lambda row: min(row['solar_radiation'] / row['clear_sky_radiation'], 1.0) 
+            if row['clear_sky_radiation'] > 0 else 0, 
+            axis=1
+        )
+        
+        fig_eff = px.line(df, x='date', y='efficiency_ratio',
+                         title='Daily System Efficiency Ratio',
+                         labels={'efficiency_ratio': 'Efficiency Ratio', 'date': 'Date'})
+        st.plotly_chart(fig_eff, use_container_width=True)
+        
+        # Show efficiency statistics
+        avg_efficiency = df['efficiency_ratio'].mean() * 100
+        st.metric("📊 Average System Efficiency", f"{avg_efficiency:.1f}%")
+    
+    # Predictive analysis based on historical data
+    st.subheader("🔮 Predictive Insights")
+    
+    # Calculate average conditions for prediction
+    avg_irradiance = df['solar_radiation'].mean()
+    avg_temp = df['temperature'].mean()
+    avg_cloud = df['cloud_cover'].mean()
+    
+    # Sample panel configuration for prediction
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.write("**Sample Panel Configuration:**")
+        surface_area = st.slider("Surface Area (m²)", 1.0, 20.0, 5.0, 0.5, key="hist_surface")
+        efficiency_val = st.slider("Efficiency (%)", 15.0, 25.0, 18.0, 0.1, key="hist_efficiency") / 100
+    
+    with col2:
+        tilt_angle, azimuth = calculate_optimal_angles(data['latitude'])
+        st.write(f"**Optimal Angles for {data['city']}:**")
+        st.write(f"Tilt Angle: {tilt_angle:.1f}°")
+        st.write(f"Azimuth: {azimuth}° (South)")
+    
+    # Make prediction based on average conditions
+    input_data = {
+        'irradiance': [avg_irradiance],
+        'temperature': [avg_temp],
+        'cloud_cover': [avg_cloud],
+        'surface_area': [surface_area],
+        'efficiency': [efficiency_val],
+        'tilt_angle': [tilt_angle],
+        'azimuth': [azimuth]
+    }
+    
+    input_df = pd.DataFrame(input_data, columns=feature_names)
+    
+    # Validate and ensure numeric data
+    input_df = validate_numeric_dataframe(input_df, feature_names)
+    
+    try:
+        prediction = model.predict(input_df)[0]
+        daily_energy = (prediction * 10) / 1000  # 10 daylight hours assumption
+        
+        st.success(f"**Estimated Average Daily Output:** {prediction:.0f} Watts ({daily_energy:.2f} kWh)")
+        
+        # Show potential savings
+        savings = calculate_energy_savings(daily_energy)
+        st.metric("💰 Estimated Monthly Savings", f"₹{savings['monthly_savings']:.2f}")
+        
+    except Exception as e:
+        st.error(f"Prediction error: {e}")
+        st.info("Please check that all input values are valid numbers.")
 
-    else:
-        st.info("👈 Select a city and load historical data from the sidebar to begin analysis")
-        st.image("https://images.unsplash.com/photo-1509391366360-2e959784a276?w=800", 
-                 caption="Solar Energy Analysis", use_column_width=True)
+else:
+    st.info("👈 Select a city and load historical data from the sidebar to begin analysis")
+    st.image("https://images.unsplash.com/photo-1509391366360-2e959784a276?w=800", 
+             caption="Solar Energy Analysis", use_column_width=True)
 
-# --- Tab 3: System Configuration ---
-with tab3:
-    st.header("System Calibration & Optimization")
-    st.write("These settings help calibrate the platform for your specific solar panel system.")
-    
-    st.markdown("#### Model & Data Insights")
-    st.info(f"""
-    **Trained Model:** XGBoost Regressor
-    **Training Data Size:** 20,000 samples (synthetic)
-    **Core Features:** {', '.join(feature_names)}
-    """)
-    
-    st.markdown("#### About the Model")
-    st.write("""
-    The model predicts solar power based on a variety of parameters. It's trained on a synthetic dataset 
-    that simulates the physics of solar power generation, accounting for factors like solar radiation, 
-    panel temperature, and cloud cover. This allows the model to learn complex, non-linear relationships 
-    and provide accurate predictions even without large amounts of real-world historical data for your specific site.
-    
-    The platform is designed to be self-improving; with future updates, it can be retrained on real-time data to
-    continuously enhance its prediction accuracy for your location.
-    """)
+# Footer
+st.sidebar.markdown("---")
+st.sidebar.info("""
+**📊 Data Source:** Open-Meteo Historical Weather API
+**📍 Features:** Historical solar radiation, temperature, cloud cover data
+**⏰ Period:** Up to 90 days of historical data
+**🌍 Coverage:** Global coverage with high accuracy
+""")
